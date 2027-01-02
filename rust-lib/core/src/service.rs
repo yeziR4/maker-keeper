@@ -9,7 +9,7 @@ use crate::config::Config;
 use crate::engine::{self, Engine, TickReport};
 use crate::types::{Route, PAIRS, TAKER_SELLS_FOREIGN, TAKER_SELLS_LEZ};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -74,11 +74,21 @@ pub struct Service {
     queue: Arc<Mutex<Vec<Event>>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    /// The only configuration file `configure` accepts. Set by the operator
+    /// through `MAKER_KEEPER_CONFIG`, otherwise by the first `configure`.
+    allowed: Option<PathBuf>,
 }
 
 impl Service {
     pub fn new() -> Self {
-        Self::default()
+        Self::only(std::env::var_os("MAKER_KEEPER_CONFIG").filter(|p| !p.is_empty()).map(PathBuf::from))
+    }
+
+    /// A service that accepts only this configuration file, when one is given.
+    pub fn only(allowed: Option<PathBuf>) -> Self {
+        let mut s = Self::default();
+        s.allowed = allowed;
+        s
     }
 
     /// A service around an engine built elsewhere (tests, embedding).
@@ -100,12 +110,29 @@ impl Service {
     }
 
     /// Loads a configuration file. Refused while the keeper is running.
+    ///
+    /// Any module can call this, and the file decides the prices and the state
+    /// directory, so the service sticks to one file for its whole life. That
+    /// file may be loaded again after an edit.
     pub fn configure(&mut self, config_path: &str) -> String {
         if self.is_running() {
             return fail("stop the keeper before loading another configuration");
         }
-        match crate::open(Path::new(config_path)) {
+        let real = |p: &Path| {
+            std::fs::canonicalize(p).map_err(|e| format!("cannot read {}: {e}", p.display()))
+        };
+        let path = match real(Path::new(config_path)) {
+            Ok(p) => p,
+            Err(e) => return fail(e),
+        };
+        if let Some(allowed) = &self.allowed {
+            if real(allowed).ok().as_ref() != Some(&path) {
+                return fail("this keeper is tied to another configuration file; to change it, unload the module or set MAKER_KEEPER_CONFIG");
+            }
+        }
+        match crate::open(&path) {
             Ok(engine) => {
+                self.allowed = Some(path);
                 let routes: Vec<String> = engine.cfg.routes.iter().map(|r| r.route().key()).collect();
                 let state_dir = engine.cfg.keeper.state_dir.display().to_string();
                 *lock(&self.engine) = Some(engine);

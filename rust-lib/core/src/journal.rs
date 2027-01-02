@@ -82,12 +82,22 @@ impl Journal {
             data,
             prev: self.head.clone(),
         };
-        let line = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
+        let mut line = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
+        let head = hash_line(&line);
+        line.push('\n');
         let io = |e: std::io::Error| format!("cannot append to {}: {e}", self.path.display());
-        self.file.write_all(line.as_bytes()).map_err(io)?;
-        self.file.write_all(b"\n").map_err(io)?;
-        self.file.sync_data().map_err(io)?;
-        self.head = hash_line(&line);
+        let start = self.file.metadata().map_err(io)?.len();
+        let written = self
+            .file
+            .write_all(line.as_bytes())
+            .and_then(|_| self.file.sync_data());
+        if let Err(e) = written {
+            // A full disk can leave half a line behind, which would break the
+            // chain for good. Take it back.
+            let _ = self.file.set_len(start);
+            return Err(io(e));
+        }
+        self.head = head;
         self.next_seq += 1;
         Ok(())
     }

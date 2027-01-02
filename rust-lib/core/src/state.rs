@@ -82,6 +82,10 @@ pub struct State {
     pub last_tick: u64,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// Ticks since the last complete one in which the maker answered but
+    /// something the guards need could not be read.
+    #[serde(default)]
+    pub blind_ticks: u32,
 }
 
 impl State {

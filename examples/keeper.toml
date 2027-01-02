@@ -44,6 +44,8 @@ reference_max_age_seconds = 900
 spread_bps = 50
 foreign_units_per_lot = 1000
 min_change_bps = 10
+# Pause instead of following a move larger than this (2000 = 20%). 0 = no limit.
+max_change_bps = 2000
 
 # Optional: balance guard for the asset you fund on this route (LEZ here).
 [route.inventory]

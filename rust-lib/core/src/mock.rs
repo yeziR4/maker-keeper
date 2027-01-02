@@ -48,6 +48,8 @@ struct Inner {
     balances: Balances,
     unreachable: bool,
     fault: Option<Fault>,
+    /// A read that fails until it is cleared.
+    broken_read: Option<String>,
     calls: Vec<String>,
     next_swap: u64,
 }
@@ -142,6 +144,7 @@ impl MockMaker {
                 },
                 unreachable: false,
                 fault: None,
+                broken_read: None,
                 calls: Vec::new(),
                 next_swap: 1,
             }),
@@ -155,6 +158,15 @@ impl MockMaker {
     }
     pub fn set_fault(&self, f: Option<Fault>) {
         self.inner.lock().unwrap().fault = f;
+    }
+    /// Makes one read method answer with something unusable.
+    pub fn set_broken_read(&self, method: Option<&str>) {
+        self.inner.lock().unwrap().broken_read = method.map(|m| m.to_string());
+    }
+    pub fn set_lez_balance_state(&self, state: &str) {
+        if let Some(l) = self.inner.lock().unwrap().balances.lez.as_mut() {
+            l.state = state.into();
+        }
     }
     pub fn set_ready(&self, v: bool) {
         self.inner.lock().unwrap().ready = v;
@@ -625,6 +637,9 @@ impl Transport for InProcess {
     fn call(&self, method: &str, param: &str) -> Result<String, CallError> {
         if self.0.inner.lock().unwrap().unreachable {
             return Err(CallError::Transport("connect: connection refused".into()));
+        }
+        if self.0.inner.lock().unwrap().broken_read.as_deref() == Some(method) {
+            return Err(CallError::Protocol("reply exceeds the size limit".into()));
         }
         match self.0.handle(method, param) {
             Ok(r) => Ok(r),

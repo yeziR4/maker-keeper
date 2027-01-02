@@ -13,7 +13,9 @@
 use maker_keeper_core::service::Service;
 
 pub trait MakerKeeperModule: Send + 'static {
-    /// Loads a maker-keeper configuration file (TOML). Call this first.
+    /// Loads a maker-keeper configuration file (TOML). Call this first. Only
+    /// one file is accepted for as long as the module stays loaded: the one in
+    /// `MAKER_KEEPER_CONFIG` if that is set, otherwise the first one loaded.
     /// Returns `{"ok":true,"routes":[...],"state_dir":"..."}`.
     fn configure(&mut self, config_path: String) -> String;
 
@@ -67,9 +69,15 @@ pub trait MakerKeeperModuleEvents {
 
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/generated/provider_gen.rs"));
 
-#[derive(Default)]
 struct Keeper {
     service: Service,
+}
+
+impl Default for Keeper {
+    /// `Service::new` reads `MAKER_KEEPER_CONFIG`; its `default` does not.
+    fn default() -> Self {
+        Self { service: Service::new() }
+    }
 }
 
 impl Keeper {

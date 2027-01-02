@@ -202,6 +202,14 @@ pub fn resume(cfg: &Config, route: &Route) -> Result<bool, String> {
     Ok(had)
 }
 
+/// A reference dated further ahead than this is refused: its age could not be
+/// judged, so it would never go stale.
+const MAX_CLOCK_SKEW_SECONDS: u64 = 60;
+
+/// After this many incomplete ticks the keeper takes its own offers down: it
+/// can no longer tell whether they should be out.
+const BLIND_TICKS: u32 = 3;
+
 enum Sent {
     Ok(String),
     Rejected(RpcError),
@@ -274,6 +282,16 @@ fn read_reference(rule: &PriceRule, now: u64) -> Result<(u64, u64), (&'static st
             .map(|d| d.as_secs())
             .unwrap_or(0),
     };
+    if observed > now.saturating_add(MAX_CLOCK_SKEW_SECONDS) {
+        return Err((
+            "reference_in_future",
+            format!(
+                "{} is dated {}s ahead of this machine's clock (the time must be Unix seconds)",
+                path.display(),
+                observed - now
+            ),
+        ));
+    }
     let age = now.saturating_sub(observed);
     if age > rule.reference_max_age_seconds {
         return Err((
@@ -459,7 +477,9 @@ impl<'a> Run<'a> {
             offer_id: offer_id.map(|s| s.to_string()),
             created_at: self.now,
         });
-        if !self.save() {
+        // Taking an offer down must work on a full disk too. It is safe without
+        // the record: the next tick reads from the maker whether it happened.
+        if !self.save() && method != maker::OFFER_WITHDRAW {
             self.st.pending = None;
             return Sent::Lost("the state file is not writable, so nothing was sent".into());
         }
@@ -475,6 +495,69 @@ impl<'a> Run<'a> {
                 Sent::Rejected(e)
             }
             Err(e) => Sent::Lost(e.to_string()),
+        }
+    }
+
+    /// Records that a route is not offering, once per distinct cause.
+    fn mark_down(&mut self, key: &str, reasons: &[String]) {
+        let prev = self.st.routes.get(key).cloned();
+        if matches!(&prev, Some(p) if !p.live && p.reasons == reasons) {
+            return;
+        }
+        self.log("route_down", json!({ "route": key, "reasons": reasons }));
+        let since = match &prev {
+            Some(p) if !p.live => p.since,
+            _ => self.now,
+        };
+        self.st.routes.insert(
+            key.to_string(),
+            RouteState {
+                live: false,
+                since,
+                reasons: reasons.to_vec(),
+            },
+        );
+    }
+
+    /// The maker answers, but something the guards need cannot be read. One
+    /// such tick changes nothing; from the third on, the keeper withdraws its
+    /// own offers rather than leave them out unguarded until they expire.
+    fn blind(&mut self, message: String) {
+        self.st.blind_ticks = self.st.blind_ticks.saturating_add(1);
+        self.fail(message.clone());
+        if self.st.blind_ticks < BLIND_TICKS {
+            return;
+        }
+        self.raise(
+            "maker_unreadable",
+            "critical",
+            format!("the guards cannot be checked, so the keeper withdraws its offers: {message}"),
+        );
+        let Ok(offers) = maker::offers(self.t, &["active"]) else {
+            return;
+        };
+        let cfg = self.cfg;
+        let ours = format!("{}-o-", cfg.keeper.id_prefix);
+        for rc in cfg.routes.iter().filter(|rc| rc.withdraw_on_pause) {
+            let route = rc.route();
+            let mut left = 0;
+            for o in offers
+                .iter()
+                .filter(|o| o.status == "active" && o.offer.pair_configuration.route == route)
+            {
+                if !o.offer.id.starts_with(&ours) {
+                    left += 1;
+                    continue;
+                }
+                match self.withdraw(&route, o, "maker state unreadable") {
+                    Step::Done(true) => {}
+                    Step::Done(false) => left += 1,
+                    Step::Abort => return,
+                }
+            }
+            if left == 0 {
+                self.mark_down(&route.key(), &["maker_unreadable".to_string()]);
+            }
         }
     }
 
@@ -497,23 +580,7 @@ impl<'a> Run<'a> {
         let cfg = self.cfg;
         for rc in &cfg.routes {
             let key = rc.route().key();
-            let prev = self.st.routes.get(&key).cloned();
-            let already = matches!(&prev, Some(p) if !p.live && p.reasons == reasons);
-            if !already {
-                self.log("route_down", json!({ "route": key, "reasons": reasons }));
-                let since = match &prev {
-                    Some(p) if !p.live => p.since,
-                    _ => self.now,
-                };
-                self.st.routes.insert(
-                    key.clone(),
-                    RouteState {
-                        live: false,
-                        since,
-                        reasons: reasons.clone(),
-                    },
-                );
-            }
+            self.mark_down(&key, &reasons);
             self.rep.routes.push(RouteReport {
                 route: key,
                 live: false,
@@ -529,7 +596,27 @@ impl<'a> Run<'a> {
         // 1. A mutation whose outcome was unclear is replayed first, with its
         //    original id and body. The maker answers a replay with the
         //    original result, so this can never apply it twice.
+        //    The record comes from a file, so it is checked first: the socket
+        //    has owner-level control and would take any method.
         if !self.dry {
+            let refused = self
+                .st
+                .pending
+                .clone()
+                .filter(|p| !maker::MUTATIONS.contains(&p.method.as_str()));
+            if let Some(p) = refused {
+                self.st.pending = None;
+                self.log(
+                    "pending_refused",
+                    json!({ "request_id": p.request_id, "method": p.method }),
+                );
+                self.raise(
+                    "pending_refused",
+                    "critical",
+                    "the state file held a request the keeper never makes; it was not sent. Check who can write to the state directory".into(),
+                );
+                self.save();
+            }
             if let Some(p) = self.st.pending.clone() {
                 match self.t.call(&p.method, &p.body) {
                     Ok(_) => {
@@ -586,17 +673,17 @@ impl<'a> Run<'a> {
         // 3. Read everything the decision needs.
         let pairs = match maker::pairs(self.t) {
             Ok(v) => v,
-            Err(e) => return self.fail(format!("maker_pair_list: {e}")),
+            Err(e) => return self.blind(format!("maker_pair_list: {e}")),
         };
         let prices = match maker::prices(self.t) {
             Ok(v) => v,
-            Err(e) => return self.fail(format!("maker_local_price_list: {e}")),
+            Err(e) => return self.blind(format!("maker_local_price_list: {e}")),
         };
         // Consumed offers link a swap to the offer it came from. If that list
         // has grown past what the maker will return, fall back to open offers.
         let offers = match maker::offers(self.t, &["active", "reserved", "consumed"]) {
             Ok(v) => v,
-            Err(CallError::Transport(e)) => return self.fail(format!("maker_offer_list: {e}")),
+            Err(CallError::Transport(e)) => return self.blind(format!("maker_offer_list: {e}")),
             Err(_) => match maker::offers(self.t, &["active", "reserved"]) {
                 Ok(v) => {
                     self.rep.warnings.push(
@@ -604,12 +691,12 @@ impl<'a> Run<'a> {
                     );
                     v
                 }
-                Err(e) => return self.fail(format!("maker_offer_list: {e}")),
+                Err(e) => return self.blind(format!("maker_offer_list: {e}")),
             },
         };
         let swaps = match maker::swaps(self.t) {
             Ok(v) => v,
-            Err(e) => return self.fail(format!("swap_history: {e}")),
+            Err(e) => return self.blind(format!("swap_history: {e}")),
         };
         let cfg = self.cfg;
         let want_zcash = cfg
@@ -619,18 +706,18 @@ impl<'a> Run<'a> {
         let balances = match maker::balances(self.t, want_zcash) {
             Ok(b) => b,
             Err(CallError::Transport(e)) => {
-                return self.fail(format!("maker_wallet_balances_v1: {e}"))
+                return self.blind(format!("maker_wallet_balances_v1: {e}"))
             }
             Err(e) => {
                 self.rep
                     .warnings
-                    .push(format!("balances unavailable, inventory is not checked: {e}"));
+                    .push(format!("balances unavailable: {e}"));
                 Balances::default()
             }
         };
         let pauses = match Pauses::load(&cfg.pauses_path()) {
             Ok(p) => p,
-            Err(e) => return self.fail(e),
+            Err(e) => return self.blind(e),
         };
 
         // 4. Swaps: record what is new, what moved, what finished.
@@ -740,6 +827,7 @@ impl<'a> Run<'a> {
 
         self.clear_alerts();
         self.st.last_error = None;
+        self.st.blind_ticks = 0;
     }
 
     /// Returns the number of open swaps and the ids that need the operator.
@@ -997,16 +1085,26 @@ impl<'a> Run<'a> {
                             lez_units_per_lot: lez,
                             foreign_units_per_lot: lot,
                         };
-                        let small_move = match cur_price {
-                            Some(cp) => {
-                                ratio::change_bps(
-                                    (cp.value.lez_units_per_lot, cp.value.foreign_units_per_lot),
-                                    (lez, lot),
-                                ) < rule.min_change_bps as f64
-                            }
-                            None => false,
-                        };
-                        if !small_move {
+                        let old = cur_price
+                            .map(|cp| (cp.value.lez_units_per_lot, cp.value.foreign_units_per_lot));
+                        let small_move = old
+                            .is_some_and(|o| ratio::change_bps(o, (lez, lot)) < rule.min_change_bps as f64);
+                        // Measured from the lower price, so a fall to a tenth
+                        // counts as much as a rise to ten times.
+                        let jump = old.map_or(0.0, |o| {
+                            ratio::change_bps(o, (lez, lot)).max(ratio::change_bps((lez, lot), o))
+                        });
+                        if rule.reference_file.is_some()
+                            && rule.max_change_bps > 0
+                            && jump > rule.max_change_bps as f64
+                        {
+                            price_problem = true;
+                            reasons.push("price_jump".into());
+                            self.rep.warnings.push(format!(
+                                "{route}: the reference asks for {lez}/{lot}, more than {} bps from the maker's price; if it is right, raise price.max_change_bps",
+                                rule.max_change_bps
+                            ));
+                        } else if !small_move {
                             desired_price = Some(candidate);
                         }
                     }
@@ -1073,6 +1171,10 @@ impl<'a> Run<'a> {
                         );
                     }
                 }
+            } else if route.funding_asset() != "Monero" && !icfg.allow_unknown_balance {
+                // The maker API never reports Monero; anything else missing
+                // is a fault, and an unknown balance cannot back an offer.
+                reasons.push("balance_unknown".into());
             }
         }
 

@@ -674,3 +674,193 @@ fn the_service_runs_in_the_background_and_queues_events() {
     assert!(r.kinds().contains(&"keeper_start".to_string()));
     assert!(r.kinds().contains(&"keeper_stop".to_string()));
 }
+
+#[test]
+fn a_request_the_keeper_never_makes_is_not_sent_from_the_state_file() {
+    let mut r = rig("foreign-pending", BTC_SELL);
+    r.tick();
+    let mut st = r.state();
+    st.pending = Some(maker_keeper_core::state::PendingMutation {
+        kind: "publish".into(),
+        method: "maker_actor_refund_v1".into(),
+        body: r#"{"request_id":"planted-0001","id":"swap-0001","expected_generation":1}"#.into(),
+        request_id: "planted-0001".into(),
+        route: "Bitcoin/TakerSellsForeign".into(),
+        offer_id: None,
+        created_at: T0,
+    });
+    st.save(&r.engine.cfg.state_path()).unwrap();
+
+    r.clock.advance(30);
+    let rep = r.tick();
+    assert!(!r.maker.calls().contains(&"maker_actor_refund_v1".to_string()));
+    assert_eq!(r.state().pending, None);
+    assert!(rep.alerts_raised.iter().any(|a| a.key == "pending_refused" && a.severity == "critical"));
+    assert!(rep.routes[0].live, "the keeper carries on");
+}
+
+#[test]
+fn a_reference_dated_in_the_future_is_refused() {
+    let mut r = rig("future", BTC_SELL_FILE);
+    write_reference(&r, 100_000);
+    r.tick();
+    assert_eq!(r.maker.active_offers(&btc_sell()).len(), 1);
+
+    // Milliseconds where seconds belong.
+    std::fs::write(
+        r.dir.join("ref.json"),
+        format!(
+            r#"{{"lez_units": 100000, "foreign_units": 1000, "observed_at_unix_seconds": {}}}"#,
+            r.clock.now() * 1000
+        ),
+    )
+    .unwrap();
+    r.clock.advance(30);
+    let rep = r.tick();
+    assert_eq!(rep.routes[0].reasons, vec!["reference_in_future"]);
+    assert!(r.maker.active_offers(&btc_sell()).is_empty());
+
+    // A clock a few seconds apart is fine.
+    write_reference(&r, 100_000);
+    let now = r.clock.now();
+    r.clock.set(now - 20);
+    assert!(r.tick().routes[0].live);
+}
+
+#[test]
+fn a_price_jump_pauses_instead_of_being_quoted() {
+    for (name, wrong) in [("jump-up", 1_000_000), ("jump-down", 10_000)] {
+        let mut r = rig(name, BTC_SELL_FILE);
+        write_reference(&r, 100_000);
+        r.tick();
+
+        r.clock.advance(30);
+        write_reference(&r, wrong);
+        let rep = r.tick();
+        assert_eq!(rep.routes[0].reasons, vec!["price_jump"]);
+        assert_eq!(outcomes(&rep), vec![ok("withdraw")]);
+        assert_eq!(r.maker.price(&btc_sell()).unwrap().lez_units_per_lot, 99, "the maker keeps the old price");
+
+        // The source recovers: offering resumes by itself.
+        r.clock.advance(30);
+        write_reference(&r, 101_000);
+        assert!(r.tick().routes[0].live);
+    }
+
+    // The operator can lift the limit.
+    let mut r = rig("jump-off", &format!("{BTC_SELL_FILE}max_change_bps = 0\n"));
+    write_reference(&r, 100_000);
+    r.tick();
+    r.clock.advance(30);
+    write_reference(&r, 1_000_000);
+    assert!(r.tick().routes[0].live);
+    assert_eq!(r.maker.price(&btc_sell()).unwrap().lez_units_per_lot, 990);
+}
+
+#[test]
+fn offers_come_down_when_the_guards_stay_unreadable() {
+    for read in ["swap_history", "maker_local_price_list", "maker_pair_list"] {
+        let mut r = rig(&format!("blind-{read}"), BTC_SELL);
+        r.tick();
+        r.maker.set_broken_read(Some(read));
+        for _ in 0..2 {
+            r.clock.advance(30);
+            let rep = r.tick();
+            assert!(rep.error.is_some());
+            assert!(rep.actions.is_empty(), "a short hiccup changes nothing");
+        }
+        r.clock.advance(30);
+        let rep = r.tick();
+        assert_eq!(outcomes(&rep), vec![ok("withdraw")], "{read}");
+        assert!(r.maker.active_offers(&btc_sell()).is_empty());
+        assert!(rep.alerts_raised.iter().any(|a| a.key == "maker_unreadable" && a.severity == "critical"));
+        assert_eq!(r.count("route_down"), 1);
+
+        r.maker.set_broken_read(None);
+        r.clock.advance(30);
+        let rep = r.tick();
+        assert_eq!(outcomes(&rep), vec![ok("publish")]);
+        assert!(rep.alerts_cleared.contains(&"maker_unreadable".to_string()));
+        assert_eq!(r.state().blind_ticks, 0);
+    }
+}
+
+#[test]
+fn a_damaged_pause_file_does_not_leave_offers_out() {
+    let mut r = rig("bad-pauses", BTC_SELL);
+    r.tick();
+    std::fs::write(r.engine.cfg.pauses_path(), "{ not json").unwrap();
+    for _ in 0..3 {
+        r.clock.advance(30);
+        r.tick();
+    }
+    assert!(r.maker.active_offers(&btc_sell()).is_empty());
+}
+
+#[test]
+fn an_unknown_balance_pauses_unless_the_operator_allows_it() {
+    let mut r = rig("unknown-balance", BTC_SELL);
+    r.tick();
+    r.maker.set_lez_balance_state("unavailable");
+    r.clock.advance(30);
+    let rep = r.tick();
+    assert_eq!(rep.routes[0].reasons, vec!["balance_unknown"]);
+    assert_eq!(outcomes(&rep), vec![ok("withdraw")]);
+
+    let mut r = rig("unknown-allowed", &format!("{BTC_SELL}[route.inventory]\nallow_unknown_balance = true\n"));
+    r.maker.set_lez_balance_state("unavailable");
+    assert!(r.tick().routes[0].live);
+}
+
+#[test]
+fn an_offer_can_be_withdrawn_when_nothing_can_be_written() {
+    let mut r = rig("full-disk", BTC_SELL);
+    r.tick();
+    engine::pause(&r.engine.cfg, &btc_sell(), "", r.clock.now()).unwrap();
+    // The state file is written through `state.tmp`: a directory there makes
+    // every save fail, as a full disk would.
+    std::fs::create_dir(r.dir.join("state.tmp")).unwrap();
+    r.clock.advance(30);
+    let rep = r.tick();
+    assert!(rep.error.is_some(), "the problem is still reported");
+    assert!(r.maker.active_offers(&btc_sell()).is_empty());
+
+    // Publishing still needs the record on disk first.
+    engine::resume(&r.engine.cfg, &btc_sell()).unwrap();
+    r.clock.advance(30);
+    r.tick();
+    assert!(r.maker.active_offers(&btc_sell()).is_empty());
+}
+
+#[test]
+fn the_service_sticks_to_one_configuration_file() {
+    use maker_keeper_core::service::Service;
+
+    let r = rig("one-config", BTC_SELL);
+    let write = |name: &str, text: String| {
+        let p = r.dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        p.display().to_string()
+    };
+    let good = format!("[maker]\ntcp = \"127.0.0.1:1\"\n[keeper]\nstate_dir = '{}'\n", r.dir.display());
+    let (mine, other) = (write("mine.toml", good.clone()), write("other.toml", good));
+    let accepted = |answer: String| answer.contains("\"ok\":true");
+
+    // The first file loaded is the only one from then on; it can be reloaded.
+    let mut s = Service::only(None);
+    assert!(accepted(s.configure(&mine)));
+    assert!(!accepted(s.configure(&other)));
+    assert!(accepted(s.configure(&mine)));
+
+    // Named by the operator: nobody else gets to be first.
+    let mut s = Service::only(Some(mine.clone().into()));
+    assert!(!accepted(s.configure(&other)));
+    assert!(accepted(s.configure(&mine)));
+
+    // A file that is not a configuration is refused without quoting it.
+    let private = write("private.txt", "first line\nvery private text\n".into());
+    let answer = Service::only(None).configure(&private);
+    assert!(!accepted(answer.clone()));
+    assert!(answer.contains("line 1"), "{answer}");
+    assert!(!answer.contains("first line") && !answer.contains("private text"), "{answer}");
+}

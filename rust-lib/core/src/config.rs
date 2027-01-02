@@ -160,6 +160,10 @@ pub struct PriceRule {
     /// Ignore reference moves smaller than this.
     #[serde(default)]
     pub min_change_bps: u32,
+    /// Pause instead of following `reference_file` when it is further than this
+    /// from the price on the maker. 0 means no limit.
+    #[serde(default = "d_max_change")]
+    pub max_change_bps: u32,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -175,6 +179,10 @@ pub struct InventoryCfg {
     /// Kept aside for fees on top of what the offers need.
     #[serde(default)]
     pub fee_reserve: u64,
+    /// Keep offering while the maker does not report this balance. Off by
+    /// default: a balance that cannot be read cannot back an offer.
+    #[serde(default)]
+    pub allow_unknown_balance: bool,
 }
 
 fn d_timeout() -> u64 {
@@ -210,6 +218,9 @@ fn d_one() -> u32 {
 fn d_ref_age() -> u64 {
     900
 }
+fn d_max_change() -> u32 {
+    2_000
+}
 
 impl Config {
     pub fn load(path: &Path) -> Result<Config, String> {
@@ -219,7 +230,16 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Config, String> {
-        let cfg: Config = toml::from_str(text).map_err(|e| format!("config: {e}"))?;
+        let cfg: Config = toml::from_str(text).map_err(|e| {
+            // Not toml's own display: it quotes the offending line, and the
+            // module returns this message to whoever named the file.
+            let line = e
+                .span()
+                .and_then(|s| text.get(..s.start))
+                .map(|before| format!("line {}: ", before.matches('\n').count() + 1))
+                .unwrap_or_default();
+            format!("config: {line}{}", e.message())
+        })?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -382,6 +402,8 @@ reference_max_age_seconds = 900
 spread_bps = 50
 foreign_units_per_lot = 1000
 min_change_bps = 10
+# Pause instead of following a move larger than this (2000 = 20%). 0 = no limit.
+max_change_bps = 2000
 
 # Optional: balance guard for the asset you fund on this route (LEZ here).
 [route.inventory]

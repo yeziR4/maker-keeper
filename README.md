@@ -71,11 +71,11 @@ would otherwise do by eye.
 | Feature | What it does |
 |---|---|
 | Offer keep-alive | Keeps `target_offers` live on each route. Republishes when an offer is taken or expires, or `renew_before_seconds` ahead of expiry so the route never goes dark. |
-| Reference pricing | Reads a reference price from a file your own price source writes, applies a spread in basis points on the side that favours the maker, and saves it as the maker's local price. Small moves below `min_change_bps` are ignored. A reference older than `reference_max_age_seconds` stops quoting instead of quoting stale. |
+| Reference pricing | Reads a reference price from a file your own price source writes, applies a spread in basis points on the side that favours the maker, and saves it as the maker's local price. Small moves below `min_change_bps` are ignored. A reference older than `reference_max_age_seconds`, or dated in the future, stops quoting. So does one further than `max_change_bps` (20% by default) from the price on the maker. |
 | Offer replacement | When terms change, withdraws the keeper's own outdated offers and publishes at the new terms. |
-| Inventory guard | Before offering, checks that the maker holds enough of the asset it would pay out: LEZ, BTC (`trusted_sat`), or for Zcash one mature uncommitted output large enough for a swap. Pauses and alerts when it does not. |
+| Inventory guard | Before offering, checks that the maker holds enough of the asset it would pay out: LEZ, BTC (`trusted_sat`), or for Zcash one mature uncommitted output large enough for a swap. Pauses and alerts when it does not, or when the maker does not report the balance. |
 | Exposure limit | Stops offering while `max_open_swaps` swaps are in flight. |
-| Safety pauses | Stops offering when the maker is not ready, delivery or chat is down, LEZ finality has stalled, a route's chain is unavailable, or a swap needs the operator. |
+| Safety pauses | Stops offering when the maker is not ready, delivery or chat is down, LEZ finality has stalled, a route's chain is unavailable, or a swap needs the operator. If swaps, offers, prices or pauses cannot be read for three ticks, the keeper withdraws its own offers. |
 | Manual pause | `pause` / `resume` per route, effective at the next tick. |
 | Evidence journal | An append-only, hash-chained log of every offer, swap, pause, outage and alert, with a heartbeat. |
 | Operating report | Markdown from the journal: availability per route, every interruption with cause and duration, every swap with its transaction ids, totals by outcome, and the periods the keeper itself was not running. |
@@ -155,8 +155,8 @@ flip with direction.
 | `target_offers`, `renew_before_seconds` | How many live offers to keep, and how far ahead of expiry to renew. |
 | `minimum_foreign_units`, `maximum_foreign_units`, `offer_ttl_seconds` | Route terms. Give all three and the keeper saves them on the maker; leave all three out and it uses whatever is already saved there and never rewrites it. |
 | `withdraw_on_pause`, `replace_stale_offers` | Both default to true. |
-| `[route.price]` | Optional. `reference_file` (or fixed `reference_lez_units` + `reference_foreign_units`), `spread_bps`, `foreign_units_per_lot`, `min_change_bps`, `reference_max_age_seconds`. |
-| `[route.inventory]` | Optional. `warn_below`, `pause_below`, `fee_reserve`. Without it the keeper still requires enough to back the offers. |
+| `[route.price]` | Optional. `reference_file` (or fixed `reference_lez_units` + `reference_foreign_units`), `spread_bps`, `foreign_units_per_lot`, `min_change_bps`, `max_change_bps`, `reference_max_age_seconds`. `max_change_bps` is measured from the price on the maker, in either direction; after a real move that large, raise it (0 = no limit) and restart the keeper. |
+| `[route.inventory]` | Optional. `warn_below`, `pause_below`, `fee_reserve`, `allow_unknown_balance`. Without it the keeper still requires enough to back the offers. |
 
 The reference file is one JSON object, rewritten by whatever you use as a price
 source:
@@ -204,6 +204,12 @@ given state directory, not both at once.
 
 A failure is always `{"ok":false,"error":"..."}`.
 
+The module cannot tell which module is calling it. `configure` therefore accepts
+one file for as long as the module stays loaded: the one named in
+`MAKER_KEEPER_CONFIG` if that is set in the module host's environment, otherwise
+the first one loaded. Set the variable, so that no other module can get there
+first. `pause`, `resume`, `start`, `stop` and `tick` remain open to any module.
+
 Events: `alert(alert_json)` when an alert is raised or cleared, and
 `action(action_json)` for each publish, withdraw or route save. Events from the
 background loop are queued and emitted on the module's own thread at the next
@@ -240,7 +246,8 @@ true when written. The transaction ids are what a third party can check.
 ## How a tick works
 
 1. If an earlier change got no definite answer, send it again with the same
-   request id and the same body. The maker answers a replay with the original
+   request id and the same body. Only the three methods above are ever sent,
+   whatever the state file says. The maker answers a replay with the original
    result, so a lost reply can never produce a second offer.
 2. `maker_health`. No answer means an outage: recorded once, with its end.
 3. Read routes, prices, offers, swaps and balances.

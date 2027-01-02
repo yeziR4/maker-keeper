@@ -58,6 +58,11 @@ pub const ROUTE_SAVE: &str = "maker_local_route_save_v1";
 pub const OFFER_PUBLISH: &str = "maker_offer_publish_v1";
 pub const OFFER_WITHDRAW: &str = "maker_offer_withdraw";
 
+/// Every method the keeper may send that changes the maker. The owner socket
+/// accepts far more than these, so nothing read back from disk is sent unless
+/// its method is on this list.
+pub const MUTATIONS: [&str; 3] = [ROUTE_SAVE, OFFER_PUBLISH, OFFER_WITHDRAW];
+
 /// Body of `maker_local_route_save_v1`. A `None` revision means "insert only".
 pub fn route_save_body(
     request_id: &str,
